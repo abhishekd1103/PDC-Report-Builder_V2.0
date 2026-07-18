@@ -2,18 +2,21 @@
 TCC Coordination Report Generator (v2)
 ======================================
 Streamlit web app that consumes:
-  • Multiple TCC images in .EMF format, named  <PathID>_p.emf  (Phase TCC)
-                                     and       <PathID>_g.emf  (Ground TCC)
+  • Multiple TCC images in .EMF format, named  <PathID>_p.emf / <PathID>_ph.emf
+    (Phase TCC) and, optionally,  <PathID>_g.emf  (Ground TCC).
   • One or more PDC settings workbooks (.xlsx). Each workbook name should
-    begin with the corresponding PathID, e.g. "PH2-A1_0-Rec_PDC_...xlsx".
-    The settings sheet is normally called "Relay"; if there is a "Project Info"
+    begin with the corresponding PathID, e.g. "PH2-A1.0-Rec_PDC_...xlsx".
+    The device type is inferred from the name ("...-Relay - Brief.xlsx" →
+    Relay, "...-LV Circuit Breaker- Brief.xlsx" → LVCB); the two use different
+    table layouts, both of which are reproduced. If there is a "Project Info"
     sheet, its fields are auto-loaded into the report metadata on first upload.
 
 Report layout per path:
   Page 1 – A4 Portrait   →  Phase TCC (full page)
-  Page 2 – A4 Portrait   →  Ground TCC (full page)
-  Page 3 – A3 Landscape  →  Full settings table (with merged-cell header
-                            preserved from Excel)
+  Page 2 – A4 Portrait   →  Ground TCC (full page)  — only if a _g EMF exists
+  Next   – A3 Landscape  →  Full settings table (with merged-cell header
+                            preserved from Excel). When a path has no ground
+                            TCC, this table follows directly after the phase TCC.
   → then a section break back to A4 Portrait for the next path.
 
 Run:
@@ -102,7 +105,14 @@ _docx_image_module._ImageHeaderFactory = _patched_image_factory
 # Constants
 # ============================================================
 
-DEFAULT_SETTINGS_SHEET_HINTS = ["Relay", "Settings", "PDC", "PDC Settings"]
+DEFAULT_SETTINGS_SHEET_HINTS = [
+    "Relay", "LVCB_LVSST", "LVCB", "Breaker",
+    "Settings", "PDC", "PDC Settings",
+]
+
+# Protective-device types inferred from the settings-workbook filename, and the
+# human-readable label used for headings in the report.
+DEVICE_LABELS = {"Relay": "Relay", "LVCB": "LV Circuit Breaker"}
 
 # Standard Word paper sizes
 A4_W, A4_H = Mm(210), Mm(297)
@@ -118,17 +128,38 @@ def parse_emf_filename(name: str):
     """
     Extract (path_id, kind) from an EMF filename.
     kind ∈ {'phase', 'ground', 'unknown'}.
-      'PH2-A1_0_p.emf' → ('PH2-A1_0', 'phase')
-      'PH2-A1_0_g.emf' → ('PH2-A1_0', 'ground')
+      'PH2-A1.0_p.emf'  → ('PH2-A1.0', 'phase')
+      'PH2-A2.0_ph.emf' → ('PH2-A2.0', 'phase')
+      'PH2-A1.0_g.emf'  → ('PH2-A1.0', 'ground')
+
+    Phase suffixes:  _p, _ph   (any case, e.g. _P, _Ph, _PH)
+    Ground suffixes: _g, _gnd  (any case)
+    The longer suffix is tested first so that '_ph' is not mistaken for '_p'.
     """
     stem = Path(name).stem
-    for suf in ("_p", "_P"):
-        if stem.endswith(suf):
-            return stem[:-len(suf)], "phase"
-    for suf in ("_g", "_G"):
-        if stem.endswith(suf):
-            return stem[:-len(suf)], "ground"
+    low = stem.lower()
+    for suf in ("_ph", "_p"):
+        if low.endswith(suf):
+            return stem[: -len(suf)], "phase"
+    for suf in ("_gnd", "_g"):
+        if low.endswith(suf):
+            return stem[: -len(suf)], "ground"
     return stem, "unknown"
+
+
+def detect_device_type(name: str) -> Optional[str]:
+    """
+    Infer the protective-device type from a settings-workbook filename.
+      '...-Relay - Brief.xlsx'             → 'Relay'
+      '...-LV Circuit Breaker- Brief.xlsx' → 'LVCB'
+    Returns None when the type cannot be determined.
+    """
+    low = Path(name).stem.lower()
+    if "lv circuit breaker" in low or "lvcb" in low:
+        return "LVCB"
+    if "relay" in low:
+        return "Relay"
+    return None
 
 
 def match_excel_to_path(path_id: str, excel_files):
@@ -163,6 +194,7 @@ class TCCPath:
     ground_emf: Optional[object] = None
     excel_file: Optional[object] = None
     sheet_name: Optional[str] = None
+    device_type: Optional[str] = None
     include: bool = True
     # Populated at generation time:
     phase_emf_path: Optional[Path] = None
@@ -191,6 +223,8 @@ def group_paths(emf_files, excel_files) -> List[TCCPath]:
     # Match Excel
     for pid, p in paths_dict.items():
         p.excel_file = match_excel_to_path(pid, excel_files)
+        if p.excel_file is not None:
+            p.device_type = detect_device_type(p.excel_file.name)
 
     # Sort by identifier for stable ordering
     return sorted(paths_dict.values(), key=lambda x: x.identifier)
@@ -391,16 +425,80 @@ def format_cell_value(v) -> str:
     return str(v)
 
 
-def add_settings_table(doc, ws, skip_title_rows: bool = True):
-    """Reproduce a worksheet in the doc, preserving merged cells."""
+def _cell_nonempty(ws, r, c) -> bool:
+    v = ws.cell(r, c).value
+    return v is not None and str(v).strip() != ""
+
+
+def collect_footnotes(ws) -> List[str]:
+    """Gather footnote lines (strings beginning with '*'), e.g. the LVCB
+    '* Library settings have been modified.' note. The bare single-character
+    '*' row markers are ignored (len check)."""
+    notes: List[str] = []
+    for row in ws.iter_rows():
+        for cell in row:
+            v = cell.value
+            if isinstance(v, str):
+                s = v.strip()
+                if s.startswith("*") and len(s) > 3 and s not in notes:
+                    notes.append(s)
+    return notes
+
+
+def compute_table_region(ws):
+    """
+    Locate the real settings-table rectangle.
+
+    Relay workbooks use a 2-row header spanning columns B..T with no marker
+    column, while LVCB workbooks use a 3-row header spanning columns B..S plus
+    a narrow column 'A' that only holds '*' row markers and a trailing footnote
+    row. This detects the header band, restricts the table to the columns the
+    header actually occupies (dropping the marker column), and ends the table at
+    the last row carrying data inside those columns (dropping the footnote and
+    any trailing blank rows).
+
+    Returns (header_rows, min_row, max_row, min_col, max_col) or None if empty.
+    """
     bounds = extract_used_bounds(ws)
     if bounds[0] is None:
+        return None
+    min_row, max_row, min_col, max_col = bounds
+
+    # Skip the merged single-cell title row(s) at the top.
+    header_start = trim_title_rows(ws, min_row, max_row, min_col, max_col)
+    header_rows = detect_header_rows(ws, header_start)
+    header_end = header_start + header_rows - 1
+
+    # Columns that actually carry the header → excludes a stray marker column.
+    tbl_min_col = tbl_max_col = None
+    for c in range(min_col, max_col + 1):
+        if any(_cell_nonempty(ws, r, c) for r in range(header_start, header_end + 1)):
+            if tbl_min_col is None:
+                tbl_min_col = c
+            tbl_max_col = c
+    if tbl_min_col is None:                       # no header detected – fall back
+        tbl_min_col, tbl_max_col = min_col, max_col
+
+    # Last row carrying data inside the table columns → drops footnote / blank
+    # rows that live only in the marker column.
+    tbl_max_row = header_end
+    for r in range(header_end + 1, max_row + 1):
+        if any(_cell_nonempty(ws, r, c) for c in range(tbl_min_col, tbl_max_col + 1)):
+            tbl_max_row = r
+
+    return header_rows, header_start, tbl_max_row, tbl_min_col, tbl_max_col
+
+
+def add_settings_table(doc, ws):
+    """Reproduce a worksheet's settings table in the doc, preserving merged
+    cells. Works for both the Relay (2 header rows) and LVCB (3 header rows,
+    marker column + footnote) layouts."""
+    region = compute_table_region(ws)
+    if region is None:
         p = doc.add_paragraph()
         p.add_run("[Settings sheet is empty]").italic = True
         return
-    min_row, max_row, min_col, max_col = bounds
-    if skip_title_rows:
-        min_row = trim_title_rows(ws, min_row, max_row, min_col, max_col)
+    header_rows, min_row, max_row, min_col, max_col = region
 
     n_rows = max_row - min_row + 1
     n_cols = max_col - min_col + 1
@@ -440,9 +538,8 @@ def add_settings_table(doc, ws, skip_title_rows: bool = True):
         except Exception:
             pass  # merge conflicts silently ignored
 
-    # Header row styling
-    header_rows = detect_header_rows(ws, min_row)
-    for r in range(header_rows):
+    # Header row styling (header_rows comes from compute_table_region)
+    for r in range(min(header_rows, n_rows)):
         for c in range(n_cols):
             cell = table.cell(r, c)
             shade_cell(cell, "1F4E78")
@@ -453,6 +550,15 @@ def add_settings_table(doc, ws, skip_title_rows: bool = True):
                     run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
 
     apply_table_borders(table)
+
+    # Footnotes (e.g. '* Library settings have been modified.') rendered below
+    # the table, since the marker column they annotate has been dropped.
+    for note in collect_footnotes(ws):
+        fp = doc.add_paragraph()
+        fr = fp.add_run(note)
+        fr.italic = True
+        fr.font.size = Pt(8)
+        fr.font.color.rgb = RGBColor(0x40, 0x40, 0x40)
 
 
 # ============================================================
@@ -529,9 +635,10 @@ def add_intro_section(doc, info, n_paths):
     if info.get("location"):
         intro += f" at {info['location']}"
     intro += (
-        ". For each coordination path, the phase and ground time–current characteristic "
-        "(TCC) curves are presented on individual A4 pages followed by the tabulated "
-        "relay and protection device settings on an A3 landscape sheet."
+        ". For each coordination path, the phase time–current characteristic (TCC) "
+        "curve — and, where applicable, the ground TCC — is presented on individual A4 "
+        "pages, followed by the tabulated relay or low-voltage circuit-breaker settings "
+        "on an A3 landscape sheet."
     )
     doc.add_paragraph(intro)
     doc.add_paragraph(
@@ -618,39 +725,43 @@ def build_report(project_info, paths: List[TCCPath], options):
 
         doc.add_heading(f"2.{idx} {p.title}", level=2)
 
+        has_ground = p.ground_emf_path is not None
+
         # ---- Phase TCC page ----
+        # When there is no separate ground TCC, the single curve covers the whole
+        # path, so it is labelled just "TCC" rather than "Phase TCC".
+        phase_label = "Phase TCC" if has_ground else "TCC"
         if p.phase_emf_path is not None:
             add_tcc_page(doc, p.title, p.phase_emf_path,
-                         options["tcc_image_width_mm"], "Phase TCC")
+                         options["tcc_image_width_mm"], phase_label)
         else:
             msg = doc.add_paragraph()
             msg.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            r = msg.add_run(f"[No Phase TCC (_p.emf) provided for path '{p.identifier}']")
+            r = msg.add_run(f"[No Phase TCC (_p/_ph.emf) provided for path '{p.identifier}']")
             r.italic = True
             r.font.color.rgb = RGBColor(0x80, 0x80, 0x80)
 
-        doc.add_page_break()
-
-        # ---- Ground TCC page ----
-        if p.ground_emf_path is not None:
+        # ---- Ground TCC page (only when a ground TCC exists) ----
+        # If there is no ground TCC the settings table follows directly after the
+        # phase TCC — no blank ground page or placeholder is inserted.
+        if has_ground:
+            doc.add_page_break()
             add_tcc_page(doc, p.title, p.ground_emf_path,
                          options["tcc_image_width_mm"], "Ground TCC")
-        else:
-            msg = doc.add_paragraph()
-            msg.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            r = msg.add_run(f"[No Ground TCC (_g.emf) provided for path '{p.identifier}']")
-            r.italic = True
-            r.font.color.rgb = RGBColor(0x80, 0x80, 0x80)
 
         # ---- A3 Landscape section for the settings table ----
+        # The new-page section break makes the table start on its own page, so
+        # with no ground TCC it lands on the page right after the phase TCC.
         sec_landscape = doc.add_section(WD_SECTION.NEW_PAGE)
         set_page(sec_landscape, portrait=False, size="A3", margin_mm=15)
         add_footer_page_numbers(sec_landscape)
 
-        doc.add_heading(f"Settings — {p.title}", level=3)
+        dev_label = DEVICE_LABELS.get(p.device_type)
+        heading = f"Settings ({dev_label}) — {p.title}" if dev_label else f"Settings — {p.title}"
+        doc.add_heading(heading, level=3)
 
         if p.wb is not None and p.sheet_name:
-            add_settings_table(doc, p.wb[p.sheet_name], skip_title_rows=True)
+            add_settings_table(doc, p.wb[p.sheet_name])
         else:
             msg = doc.add_paragraph()
             msg.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -683,9 +794,11 @@ st.set_page_config(page_title="TCC Report Generator", page_icon="⚡", layout="w
 
 st.title("⚡ TCC Coordination Report Generator")
 st.caption(
-    "Upload TCC images (_p / _g EMFs) and PDC settings workbooks. "
-    "The app auto-pairs each path and produces a DOCX with Phase / Ground TCCs "
-    "on A4 portrait pages followed by the settings table on A3 landscape."
+    "Upload TCC images (_p / _ph phase and _g ground EMFs) and PDC settings "
+    "workbooks (Relay or LV Circuit Breaker). The app auto-pairs each path and "
+    "produces a DOCX with the TCC(s) on A4 portrait pages followed by the "
+    "settings table on A3 landscape. When a path has no ground TCC, the table "
+    "follows directly after the phase TCC."
 )
 
 # ---- Session state for auto-fill ----
@@ -740,7 +853,8 @@ st.subheader("1️⃣ Upload files")
 c1, c2 = st.columns(2)
 with c1:
     emf_files = st.file_uploader(
-        "TCC images (.emf) — name each file `<PathID>_p.emf` or `<PathID>_g.emf`",
+        "TCC images (.emf) — name each file `<PathID>_p.emf` / `<PathID>_ph.emf` "
+        "(phase) or `<PathID>_g.emf` (ground). Ground is optional.",
         type=["emf"],
         accept_multiple_files=True,
     )
@@ -804,12 +918,19 @@ if emf_files:
                         f"• Phase: {'✅ ' + p.phase_emf.name if p.phase_emf else '❌ missing'}"
                     )
                     st.markdown(
-                        f"• Ground: {'✅ ' + p.ground_emf.name if p.ground_emf else '❌ missing'}"
+                        "• Ground: " + (
+                            "✅ " + p.ground_emf.name if p.ground_emf
+                            else "➖ none — table follows the phase TCC"
+                        )
                     )
                 with c3:
                     st.markdown("**Settings workbook**")
                     if p.excel_file:
                         st.markdown(f"• File: ✅ {p.excel_file.name}")
+                        if p.device_type:
+                            st.markdown(
+                                f"• Type: {DEVICE_LABELS.get(p.device_type, p.device_type)}"
+                            )
                         if p.wb is not None:
                             sheet_options = p.wb.sheetnames
                             default_idx = (
@@ -835,6 +956,7 @@ if emf_files:
                             )
                             if sel != "— none —":
                                 p.excel_file = next(xf for xf in excel_files if xf.name == sel)
+                                p.device_type = detect_device_type(p.excel_file.name)
                                 try:
                                     p.wb = load_workbook(
                                         io.BytesIO(p.excel_file.getvalue()), data_only=True
@@ -849,7 +971,7 @@ active = [p for p in paths if p.include]
 can_generate = bool(active) and any(p.phase_emf or p.ground_emf for p in active)
 
 if not can_generate:
-    st.info("Upload at least one EMF (with `_p` or `_g` suffix) to enable report generation.")
+    st.info("Upload at least one EMF (with `_p`, `_ph`, or `_g` suffix) to enable report generation.")
 
 if st.button("🚀 Generate DOCX report", type="primary", disabled=not can_generate):
     with st.spinner("Building your report..."):
@@ -887,22 +1009,29 @@ with st.expander("ℹ️ Filename conventions & tips"):
     st.markdown(
         """
         **EMF filenames**
-        - `<PathID>_p.emf`  →  Phase TCC
-        - `<PathID>_g.emf`  →  Ground TCC
-        - Example: `PH2-A1_0_p.emf` and `PH2-A1_0_g.emf` form a pair for path `PH2-A1_0`.
+        - `<PathID>_p.emf` **or** `<PathID>_ph.emf`  →  Phase TCC
+        - `<PathID>_g.emf`  →  Ground TCC (optional)
+        - Example: `PH2-A1.0_p.emf` and `PH2-A1.0_g.emf` form a pair for path `PH2-A1.0`.
+        - A path may have **only a phase TCC** (e.g. `PH2-B2.0_ph.emf`). In that case the
+          settings table is placed directly after the phase TCC — no blank ground page.
 
         **Excel filenames**
         - Should begin with the same PathID, followed by `-`, `_`, or `.`.
-        - Example: `PH2-A1_0-Rec_PDC_PH2-Relay_-_Brief.xlsx` matches `PH2-A1_0`.
-        - The app looks for a sheet named **Relay** (falling back to the first non-`Project Info` sheet).
+        - The device type is read from the name:
+          `...-Relay - Brief.xlsx` → **Relay**, `...-LV Circuit Breaker- Brief.xlsx` → **LVCB**.
+        - Relay and LVCB workbooks use different table layouts (2- vs 3-row headers, and the
+          LVCB sheet has a `*` marker column plus a footnote); both are handled automatically.
+        - The settings sheet is auto-detected (**Relay**, **LVCB_LVSST**, … falling back to the
+          first non-`Project Info` sheet).
         - If a `Project Info` sheet exists with fields like Project, Location, Revision, etc.,
           those are auto-loaded into the sidebar on first upload.
 
         **Report layout per path**
-        1. Section heading (e.g. `2.1 PH2-A1_0`)
-        2. Page 1 — A4 portrait — Phase TCC
-        3. Page 2 — A4 portrait — Ground TCC
-        4. Page 3 — A3 landscape — Settings table (reproducing merged headers)
+        1. Section heading (e.g. `2.1 PH2-A1.0`)
+        2. A4 portrait — Phase TCC (labelled just "TCC" when there is no ground curve)
+        3. A4 portrait — Ground TCC *(only if a `_g` EMF was supplied)*
+        4. A3 landscape — Settings table (reproducing merged headers), with any
+           `* Library settings...` footnote shown beneath it
 
         **After downloading**
         - Open in Word → right-click the TOC placeholder → *Update Field* to populate contents.
